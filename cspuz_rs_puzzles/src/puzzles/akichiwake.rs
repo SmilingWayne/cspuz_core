@@ -43,18 +43,11 @@ pub fn solve_akichiwake(
         }
     }
 
-    let rooms = graph::borders_to_rooms(borders);
+    let room_partition = graph::borders_to_room_partition(borders);
+    let rooms = &room_partition.rooms;
+    let room_id = &room_partition.room_id;
+    let idx_in_room = &room_partition.index_in_room;
     assert_eq!(rooms.len(), clues.len());
-
-    let mut room_id = vec![vec![0; w]; h];
-    let mut idx_in_room = vec![vec![0; w]; h];
-    for i in 0..rooms.len() {
-        for j in 0..rooms[i].len() {
-            let (y, x) = rooms[i][j];
-            room_id[y][x] = i;
-            idx_in_room[y][x] = j;
-        }
-    }
 
     for i in 0..rooms.len() {
         if let Some(n) = clues[i] {
@@ -66,9 +59,12 @@ pub fn solve_akichiwake(
             }
             if rooms[i].len() == 1 {
                 let p = rooms[i][0];
+                if reduced {
+                    continue;
+                }
                 if n == 0 {
-                    solver.add_expr(is_black.at(p));
-                } else if n == 1 && !reduced {
+                    unreachable!(); // This case is already handled above
+                } else if n == 1 {
                     solver.add_expr(!is_black.at(p));
                 } else {
                     return None;
@@ -229,5 +225,18 @@ mod tests {
                 deserialize_problem,
             );
         }
+    }
+
+    #[test]
+    fn test_akichiwake_reduced() {
+        let reduced = true;
+        let borders = graph::InnerGridEdges {
+            horizontal: crate::util::tests::to_bool_2d([[1, 0]]),
+            vertical: crate::util::tests::to_bool_2d([[1], [0]]),
+        };
+        let clues = vec![Some(1), None];
+
+        let ans = solve_akichiwake(reduced, &borders, &clues);
+        assert!(ans.is_some());
     }
 }

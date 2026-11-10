@@ -124,20 +124,69 @@ impl Index<usize> for Graph {
     }
 }
 
-pub fn infer_graph_from_2d_array(shape: (usize, usize)) -> Graph {
+/// Adjacency used by a grid graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridNeighborhood {
+    Orthogonal,
+    Diagonal,
+    Eight,
+}
+
+/// Constructs a grid graph with vertex `(y, x)` numbered `y * width + x`.
+/// Empty dimensions are allowed. Each undirected edge is added once.
+pub fn grid_graph(shape: (usize, usize), neighborhood: GridNeighborhood) -> Graph {
     let (h, w) = shape;
     let mut graph = Graph::new(h * w);
     for y in 0..h {
         for x in 0..w {
-            if x < w - 1 {
+            if neighborhood != GridNeighborhood::Diagonal && x + 1 < w {
                 graph.add_edge(y * w + x, y * w + (x + 1));
             }
-            if y < h - 1 {
+            if neighborhood != GridNeighborhood::Diagonal && y + 1 < h {
                 graph.add_edge(y * w + x, (y + 1) * w + x);
+            }
+            if neighborhood != GridNeighborhood::Orthogonal && y + 1 < h {
+                if x + 1 < w {
+                    graph.add_edge(y * w + x, (y + 1) * w + x + 1);
+                }
+                if x > 0 {
+                    graph.add_edge(y * w + x, (y + 1) * w + x - 1);
+                }
             }
         }
     }
     graph
+}
+
+pub fn infer_graph_from_2d_array(shape: (usize, usize)) -> Graph {
+    grid_graph(shape, GridNeighborhood::Orthogonal)
+}
+
+/// Requires every active component to touch the boundary of the grid.
+///
+/// Components use the given neighborhood and may be disconnected within the
+/// grid. An empty set of active cells is allowed.
+pub fn active_components_touch_boundary_2d<T>(
+    solver: &mut Solver,
+    is_active: T,
+    neighborhood: GridNeighborhood,
+) where
+    T: Operand<Shape = (usize, usize), Value = CSPBoolExpr>,
+{
+    let is_active = is_active.as_ndarray();
+    let (h, w) = is_active.shape();
+    let mut graph = grid_graph((h, w), neighborhood);
+    let outer = graph.add_vertex();
+    let mut vertices: Vec<_> = is_active.into_iter().collect();
+    vertices.push(crate::solver::TRUE);
+    for y in 0..h {
+        for x in 0..w {
+            if y == 0 || y + 1 == h || x == 0 || x + 1 == w {
+                graph.add_edge(y * w + x, outer);
+            }
+        }
+    }
+    active_vertices_connected(solver, vertices, &graph);
 }
 
 /// A struct for maintaining "edges" of a grid, including those on the outer border.
@@ -230,6 +279,63 @@ impl<T> InnerGridEdges<Vec<Vec<T>>> {
 /// assert_eq!(rooms.len(), 4);
 /// ```
 pub fn borders_to_rooms(borders: &InnerGridEdges<Vec<Vec<bool>>>) -> Vec<Vec<(usize, usize)>> {
+    borders_to_room_partition(borders).rooms
+}
+
+/// Rooms of a grid and lookup tables for each cell.
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct RoomPartition {
+    /// Cells belonging to each room.
+    pub rooms: Vec<Vec<(usize, usize)>>,
+    /// `room_id[y][x]` is the index of the room containing `(y, x)`.
+    pub room_id: Vec<Vec<usize>>,
+    /// `index_in_room[y][x]` is the index of `(y, x)` within its room.
+    pub index_in_room: Vec<Vec<usize>>,
+}
+
+impl RoomPartition {
+    /// Returns the variables for edges separating `room_id` from other rooms.
+    ///
+    /// Each boundary edge appears once. Edges within the same room, including
+    /// extra borders in the original input, and the outer grid boundary are excluded.
+    /// The order of the returned variables is not guaranteed.
+    ///
+    /// `edges` must use the same cell grid as this partition. For lines connecting
+    /// cell centers, use [`GridEdges::dual`] to select the lines crossing the boundary.
+    ///
+    /// # Panics
+    /// Panics if `room_id` is out of range or `edges` does not match the grid shape.
+    pub fn boundary_edges(&self, room_id: usize, edges: &BoolInnerGridEdges) -> BoolVarArray1D {
+        let height = self.room_id.len();
+        let width = self.room_id[0].len();
+        assert_eq!(edges.horizontal.shape(), (height - 1, width));
+        assert_eq!(edges.vertical.shape(), (height, width - 1));
+
+        let mut ret = vec![];
+        for &(y, x) in &self.rooms[room_id] {
+            if y > 0 && self.room_id[y - 1][x] != room_id {
+                ret.push(edges.horizontal.at((y - 1, x)));
+            }
+            if y + 1 < height && self.room_id[y + 1][x] != room_id {
+                ret.push(edges.horizontal.at((y, x)));
+            }
+            if x > 0 && self.room_id[y][x - 1] != room_id {
+                ret.push(edges.vertical.at((y, x - 1)));
+            }
+            if x + 1 < width && self.room_id[y][x + 1] != room_id {
+                ret.push(edges.vertical.at((y, x)));
+            }
+        }
+        BoolVarArray1D::new(ret)
+    }
+}
+
+/// Returns rooms and lookup tables from the given borders.
+///
+/// Rooms are connected components as described in [`borders_to_rooms`].
+/// For every cell `(y, x)`, the returned partition satisfies
+/// `rooms[room_id[y][x]][index_in_room[y][x]] == (y, x)`.
+pub fn borders_to_room_partition(borders: &InnerGridEdges<Vec<Vec<bool>>>) -> RoomPartition {
     fn visit(
         y: usize,
         x: usize,
@@ -272,7 +378,20 @@ pub fn borders_to_rooms(borders: &InnerGridEdges<Vec<Vec<bool>>>) -> Vec<Vec<(us
         }
     }
 
-    ret
+    let mut room_id = vec![vec![0; width]; height];
+    let mut index_in_room = vec![vec![0; width]; height];
+    for (rid, room) in ret.iter().enumerate() {
+        for (idx, &(y, x)) in room.iter().enumerate() {
+            room_id[y][x] = rid;
+            index_in_room[y][x] = idx;
+        }
+    }
+
+    RoomPartition {
+        rooms: ret,
+        room_id,
+        index_in_room,
+    }
 }
 
 pub type BoolGridEdges = GridEdges<BoolVarArray2D>;
@@ -1081,9 +1200,201 @@ pub fn active_edges_directed_cycle_path(
     directed_loop
 }
 
+/// Requires the selected grid edges to form a forest.
+///
+/// Empty edge sets and multiple trees are allowed. This imposes no degree or
+/// endpoint constraints. Faces (including the outside) are connected through
+/// absent edges in the planar dual exactly when the selected edges are acyclic.
+pub fn active_edges_acyclic_grid_edges(solver: &mut Solver, edges: &BoolGridEdges) {
+    let (h, w) = edges.base_shape();
+    let outer = h * w;
+    let mut graph = Graph::new(outer + 1);
+    let mut active = vec![crate::solver::TRUE; outer + 1];
+
+    for y in 0..=h {
+        for x in 0..w {
+            let above = if y == 0 { outer } else { (y - 1) * w + x };
+            let below = if y == h { outer } else { y * w + x };
+            let v = graph.add_vertex();
+            graph.add_edge(v, above);
+            graph.add_edge(v, below);
+            active.push(!edges.horizontal.at((y, x)));
+        }
+    }
+    for y in 0..h {
+        for x in 0..=w {
+            let left = if x == 0 { outer } else { y * w + x - 1 };
+            let right = if x == w { outer } else { y * w + x };
+            let v = graph.add_vertex();
+            graph.add_edge(v, left);
+            graph.add_edge(v, right);
+            active.push(!edges.vertical.at((y, x)));
+        }
+    }
+    active_vertices_connected(solver, active, &graph);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_borders_to_room_partition() {
+        let borders = InnerGridEdges {
+            horizontal: vec![vec![true, true, false], vec![false, true, true]],
+            vertical: vec![vec![true, false], vec![false, true], vec![true, false]],
+        };
+        let partition = borders_to_room_partition(&borders);
+        assert_eq!(
+            partition.rooms,
+            vec![
+                vec![(0, 0)],
+                vec![(0, 1), (0, 2), (1, 2)],
+                vec![(1, 0), (2, 0), (1, 1)],
+                vec![(2, 1), (2, 2)],
+            ]
+        );
+        assert_eq!(
+            partition.room_id,
+            vec![vec![0, 1, 1], vec![2, 2, 1], vec![2, 3, 3]]
+        );
+        assert_eq!(
+            partition.index_in_room,
+            vec![vec![0, 0, 1], vec![0, 2, 2], vec![1, 0, 1]]
+        );
+        assert_eq!(borders_to_rooms(&borders), partition.rooms);
+    }
+
+    #[test]
+    fn test_borders_to_room_partition_single_cell() {
+        let borders = InnerGridEdges {
+            horizontal: vec![],
+            vertical: vec![vec![]],
+        };
+        assert_eq!(
+            borders_to_room_partition(&borders),
+            RoomPartition {
+                rooms: vec![vec![(0, 0)]],
+                room_id: vec![vec![0]],
+                index_in_room: vec![vec![0]],
+            }
+        );
+    }
+
+    #[test]
+    fn test_room_partition_boundary_edges() {
+        // The center cell is a room surrounded by the other room. The borders
+        // at vertical[0][0] and horizontal[1][3] lie within the surrounding room.
+        let borders = InnerGridEdges {
+            horizontal: vec![
+                vec![false, true, false, false],
+                vec![false, true, false, true],
+            ],
+            vertical: vec![
+                vec![true, false, false],
+                vec![true, true, false],
+                vec![false, false, false],
+            ],
+        };
+        let partition = borders_to_room_partition(&borders);
+        assert_eq!(partition.rooms.len(), 2);
+        let mut solver = Solver::new();
+        let edges = BoolInnerGridEdges::new(&mut solver, (3, 4));
+        let expected = BoolVarArray1D::new([
+            edges.horizontal.at((0, 1)),
+            edges.horizontal.at((1, 1)),
+            edges.vertical.at((1, 0)),
+            edges.vertical.at((1, 1)),
+        ])
+        .to_vec();
+
+        for room_id in 0..partition.rooms.len() {
+            let actual = partition.boundary_edges(room_id, &edges).to_vec();
+            assert_eq!(actual.len(), expected.len());
+            for edge in &expected {
+                assert!(actual.contains(edge));
+            }
+        }
+    }
+
+    #[test]
+    fn test_room_partition_boundary_edges_single_room() {
+        for (height, width) in [(1, 1), (1, 4), (4, 1), (2, 2)] {
+            let mut borders = InnerGridEdges {
+                horizontal: vec![vec![false; width]; height - 1],
+                vertical: vec![vec![false; width - 1]; height],
+            };
+            if height > 1 && width > 1 {
+                borders.horizontal[0][0] = true;
+            }
+            let partition = borders_to_room_partition(&borders);
+            assert_eq!(partition.rooms.len(), 1);
+            let mut solver = Solver::new();
+            let edges = BoolInnerGridEdges::new(&mut solver, (height, width));
+            assert_eq!(partition.boundary_edges(0, &edges).len(), 0);
+        }
+    }
+
+    #[test]
+    fn test_room_partition_boundary_edges_single_row_or_column() {
+        for (height, width) in [(1, 3), (3, 1)] {
+            let borders = InnerGridEdges {
+                horizontal: vec![vec![true; width]; height - 1],
+                vertical: vec![vec![true; width - 1]; height],
+            };
+            let partition = borders_to_room_partition(&borders);
+            let mut solver = Solver::new();
+            let edges = BoolInnerGridEdges::new(&mut solver, (height, width));
+            let all_edges = if height == 1 {
+                edges.vertical.flatten()
+            } else {
+                edges.horizontal.flatten()
+            };
+            for (room_id, indices) in [vec![0], vec![0, 1], vec![1]].iter().enumerate() {
+                let expected =
+                    BoolVarArray1D::new(indices.iter().map(|&i| all_edges.at(i))).to_vec();
+                let actual = partition.boundary_edges(room_id, &edges).to_vec();
+                assert_eq!(actual.len(), expected.len());
+                for edge in expected {
+                    assert!(actual.contains(&edge));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn test_room_partition_boundary_edges_horizontal_shape_mismatch() {
+        let borders = InnerGridEdges {
+            horizontal: vec![vec![false; 3]],
+            vertical: vec![vec![false; 2]; 2],
+        };
+        let partition = borders_to_room_partition(&borders);
+        let mut solver = Solver::new();
+        let edges = BoolInnerGridEdges {
+            horizontal: solver.bool_var_2d((2, 3)), // Expected (1, 3).
+            vertical: solver.bool_var_2d((2, 2)),
+        };
+
+        partition.boundary_edges(0, &edges);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn test_room_partition_boundary_edges_vertical_shape_mismatch() {
+        let borders = InnerGridEdges {
+            horizontal: vec![vec![false; 3]],
+            vertical: vec![vec![false; 2]; 2],
+        };
+        let partition = borders_to_room_partition(&borders);
+        let mut solver = Solver::new();
+        let edges = BoolInnerGridEdges {
+            horizontal: solver.bool_var_2d((1, 3)),
+            vertical: solver.bool_var_2d((2, 3)), // Expected (2, 2).
+        };
+
+        partition.boundary_edges(0, &edges);
+    }
 
     #[test]
     fn test_graph_crossable_single_cycle_grid_edges_1() {
@@ -1268,6 +1579,117 @@ mod tests {
                     vec![None, None, Some(false), None, None],
                 ]
             );
+        }
+    }
+    #[test]
+    fn grid_edges_match_neighborhood() {
+        for shape in [(0, 0), (0, 3), (3, 0), (1, 1), (1, 4), (4, 1), (3, 4)] {
+            for kind in [
+                GridNeighborhood::Orthogonal,
+                GridNeighborhood::Diagonal,
+                GridNeighborhood::Eight,
+            ] {
+                let g = super::grid_graph(shape, kind);
+                let (h, w) = shape;
+                assert_eq!(g.n_vertices(), h * w);
+                let mut expected = vec![];
+                for a in 0..h * w {
+                    for b in a + 1..h * w {
+                        let dy = (a / w).abs_diff(b / w);
+                        let dx = (a % w).abs_diff(b % w);
+                        let adjacent = match kind {
+                            GridNeighborhood::Orthogonal => dy + dx == 1,
+                            GridNeighborhood::Diagonal => dy == 1 && dx == 1,
+                            GridNeighborhood::Eight => dy <= 1 && dx <= 1,
+                        };
+                        if adjacent {
+                            expected.push((a, b));
+                        }
+                    }
+                }
+                let mut actual: Vec<_> = (0..g.n_edges()).map(|i| g[i]).collect();
+                actual.sort_unstable();
+                assert_eq!(actual, expected);
+            }
+            let old = super::infer_graph_from_2d_array(shape);
+            let new = super::grid_graph(shape, GridNeighborhood::Orthogonal);
+            assert_eq!(
+                (0..old.n_edges()).map(|i| old[i]).collect::<Vec<_>>(),
+                (0..new.n_edges()).map(|i| new[i]).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    fn accepts(shape: (usize, usize), active: &[(usize, usize)], kind: GridNeighborhood) -> bool {
+        let mut solver = Solver::new();
+        let cells = solver.bool_var_2d(shape);
+        for y in 0..shape.0 {
+            for x in 0..shape.1 {
+                solver.add_expr(cells.at((y, x)).iff(active.contains(&(y, x))));
+            }
+        }
+        // An expression input is supported as well as variables.
+        super::active_components_touch_boundary_2d(&mut solver, !!&cells, kind);
+        solver.solve().is_some()
+    }
+
+    #[test]
+    fn each_component_must_reach_boundary() {
+        use GridNeighborhood::*;
+        for kind in [Orthogonal, Diagonal, Eight] {
+            assert!(accepts((3, 3), &[], kind));
+            assert!(accepts((3, 3), &[(0, 0), (2, 2)], kind));
+            assert!(!accepts((3, 3), &[(0, 2), (1, 1)], Orthogonal));
+            assert!(!accepts((3, 3), &[(1, 1)], kind));
+            assert!(accepts((1, 3), &[(0, 1)], kind));
+            assert!(accepts((3, 1), &[(1, 0)], kind));
+            assert!(accepts((1, 1), &[(0, 0)], kind));
+            assert!(accepts((0, 3), &[], kind));
+            assert!(accepts((3, 0), &[], kind));
+        }
+        assert!(accepts((3, 3), &[(0, 0), (1, 1)], Eight));
+        assert!(accepts((3, 3), &[(0, 0), (1, 1)], Diagonal));
+        assert!(accepts((3, 3), &[(0, 1), (1, 1)], Orthogonal));
+        assert!(!accepts((3, 3), &[(0, 1), (1, 1)], Diagonal));
+    }
+
+    #[test]
+    fn acyclicity_matches_union_find() {
+        // Includes empty grids, paths, disconnected trees, branches, and cycles.
+        for shape in [(0, 0), (0, 3), (3, 0), (1, 1), (1, 2), (2, 2)] {
+            let mut solver = Solver::new();
+            let edges = BoolGridEdges::new(&mut solver, shape);
+            let (_, graph) = edges.representation();
+            for mask in 0..1usize << graph.n_edges() {
+                let mut parent: Vec<_> = (0..graph.n_vertices()).collect();
+                let mut acyclic = true;
+                for i in 0..graph.n_edges() {
+                    if mask & (1 << i) == 0 {
+                        continue;
+                    }
+                    let (mut a, mut b) = graph[i];
+                    while parent[a] != a {
+                        a = parent[a];
+                    }
+                    while parent[b] != b {
+                        b = parent[b];
+                    }
+                    if a == b {
+                        acyclic = false;
+                        break;
+                    }
+                    parent[a] = b;
+                }
+
+                let mut solver = Solver::new();
+                let edges = BoolGridEdges::new(&mut solver, shape);
+                let (vars, _) = edges.representation();
+                for (i, var) in vars.iter().enumerate() {
+                    solver.add_expr(var.iff(mask & (1 << i) != 0));
+                }
+                active_edges_acyclic_grid_edges(&mut solver, &edges);
+                assert_eq!(solver.solve().is_some(), acyclic, "{shape:?}, {mask}");
+            }
         }
     }
 }
